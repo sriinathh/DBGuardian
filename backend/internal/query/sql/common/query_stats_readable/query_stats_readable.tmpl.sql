@@ -1,0 +1,1 @@
+EXPLAIN SELECT 1 FROM {{ .Pgss }}

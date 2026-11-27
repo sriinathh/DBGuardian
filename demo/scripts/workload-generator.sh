@@ -1,0 +1,338 @@
+#!/bin/bash
+set -e
+
+# Set to an empty value to skip that host (the lite demo runs pg18-master only).
+PG17_HOST="${PG17_HOST-pg17-master}"
+STANDALONE_HOST="${STANDALONE_HOST-pg18-standalone}"
+MASTERS="pg18-master${PG17_HOST:+ $PG17_HOST}"
+# Dead rows and the query mix go to pg17 when it runs.
+ALT_HOST="${PG17_HOST:-pg18-master}"
+
+for host in $MASTERS $STANDALONE_HOST; do
+  echo "Waiting for $host..."
+  until pg_isready -h "$host" -p 5432 -U demo -d demo; do sleep 2; done
+done
+
+# --- Log insights fixtures: a table large enough for plans worth reading and a
+#     function whose statement auto_explain logs as a nested one ---
+for host in $MASTERS; do
+  psql -h "$host" -U demo -d demo <<'SQL'
+CREATE TABLE IF NOT EXISTS plan_demo AS
+  SELECT g AS id, g % 1000 AS k, md5(g::text) AS payload
+  FROM generate_series(1, 300000) g;
+ANALYZE plan_demo;
+CREATE OR REPLACE FUNCTION plan_demo_count(p int) RETURNS bigint
+LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN (SELECT count(*) FROM plan_demo WHERE k = p);
+END
+$$;
+SQL
+done
+
+echo "=== Starting continuous pgbench load ==="
+pgbench -h pg18-master -U demo -d demo -c 4 -j 2 -T 0 -P 60 &
+if [ -n "$PG17_HOST" ]; then
+  pgbench -h "$PG17_HOST" -U demo -d demo -c 2 -j 1 -T 0 -P 60 &
+fi
+
+# --- Continuous blocking loop (separate background process) ---
+echo "=== Starting continuous lock generator ==="
+(
+  while true; do
+    # Hold lock for 25 seconds, blocker waits
+    psql -h pg18-master -U demo -d demo -c \
+      "BEGIN; SELECT * FROM orders WHERE id = 1 FOR UPDATE; SELECT pg_sleep(25); COMMIT;" &
+    LOCK_PID=$!
+    sleep 2
+    # Second connection tries same row — will block for ~23 seconds
+    psql -h pg18-master -U demo -d demo -c \
+      "SELECT * FROM orders WHERE id = 1 FOR UPDATE;" &
+    wait $LOCK_PID 2>/dev/null || true
+    wait 2>/dev/null || true
+    sleep 3
+  done
+) &
+
+# --- Exclusive table lock generator (separate background process) ---
+# Holds ACCESS EXCLUSIVE on locked_table_demo for 40s, then releases it for 20s:
+# during the locked window "Describe table" cannot even read the table size
+# (pg_relation_size takes an ACCESS SHARE lock), so the API must answer 423
+# "object is locked" — and the very same page must load normally in between.
+# Set LOCK_TABLE_GENERATOR=off to keep the table always readable.
+if [ "${LOCK_TABLE_GENERATOR:-on}" != "off" ]; then
+  echo "=== Starting exclusive table lock generator ==="
+  (
+    while true; do
+      psql -h pg18-master -U demo -d demo -c \
+        "BEGIN; LOCK TABLE locked_table_demo IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(40); ROLLBACK;" 2>/dev/null
+      sleep 20
+    done
+  ) &
+else
+  echo "=== Exclusive table lock generator disabled (LOCK_TABLE_GENERATOR=off) ==="
+fi
+
+# --- Continuous long-running queries (separate background process) ---
+echo "=== Starting long-running query generator ==="
+(
+  while true; do
+    psql -h pg18-master -U demo -d demo -c \
+      "SELECT pg_sleep(20), count(*) FROM orders o1 CROSS JOIN generate_series(1, 100);" 2>/dev/null
+    sleep 5
+  done
+) &
+
+# --- Activity spike generator for auto-snapshot demo ---
+# Fires ~every 2 minutes: opens ~20 short concurrent busy queries on pg18-master
+# so that GetActiveConnectionCount crosses the threshold over baseline for
+# spike_duration, which autosnapshot detects and snapshots.
+# Set SPIKE_GENERATOR=off to disable it (keeps the steady baseline) for a clean
+# controlled test via demo/scripts/spike-test.sh.
+if [ "${SPIKE_GENERATOR:-on}" != "off" ]; then
+  echo "=== Starting activity spike generator ==="
+  (
+    sleep 90
+    while true; do
+      echo "[$(date)] firing activity spike on pg18-master"
+      for i in $(seq 1 20); do
+        psql -h pg18-master -U demo -d demo -c \
+          "SELECT pg_sleep(25), count(*) FROM generate_series(1, 1000000);" 2>/dev/null &
+      done
+      wait
+      sleep 120
+    done
+  ) &
+else
+  echo "=== Activity spike generator disabled (SPIKE_GENERATOR=off) ==="
+fi
+
+# --- Deadlock generator for Database Health demo ---
+echo "=== Starting deadlock generator ==="
+(
+  while true; do
+    # Two transactions updating rows in opposite order → guaranteed deadlock
+    psql -h pg18-master -U demo -d demo -c \
+      "BEGIN; UPDATE orders SET amount = amount + 0.01 WHERE id = 2; SELECT pg_sleep(2); UPDATE orders SET amount = amount - 0.01 WHERE id = 3; COMMIT;" 2>/dev/null &
+    PID_A=$!
+    sleep 0.5
+    psql -h pg18-master -U demo -d demo -c \
+      "BEGIN; UPDATE orders SET amount = amount + 0.01 WHERE id = 3; SELECT pg_sleep(2); UPDATE orders SET amount = amount - 0.01 WHERE id = 2; COMMIT;" 2>/dev/null &
+    PID_B=$!
+    wait $PID_A 2>/dev/null || true
+    wait $PID_B 2>/dev/null || true
+    sleep 30
+  done
+) &
+
+# --- COPY progress generator (Operation progress page, pg_stat_progress_copy) ---
+# COPY_DEMO_ROWS sets the load size (default 300000, ~40 s per load); COPY_GENERATOR=off disables it.
+if [ "${COPY_GENERATOR:-on}" != "off" ]; then
+  echo "=== Starting COPY progress generator ==="
+  copy_rows="${COPY_DEMO_ROWS:-300000}"
+  psql -h pg18-master -U demo -d demo <<SQL
+CREATE TABLE IF NOT EXISTS copy_demo (id integer, payload text);
+CREATE OR REPLACE FUNCTION copy_demo_throttle() RETURNS trigger
+LANGUAGE plpgsql AS \$\$
+BEGIN
+  PERFORM pg_sleep(0.0001);
+  RETURN NEW;
+END
+\$\$;
+CREATE OR REPLACE TRIGGER copy_demo_throttle BEFORE INSERT ON copy_demo
+  FOR EACH ROW EXECUTE FUNCTION copy_demo_throttle();
+COPY (SELECT g, md5(g::text) FROM generate_series(1, $copy_rows) g)
+  TO '/tmp/copy_demo.csv' WITH (FORMAT csv);
+SQL
+  (
+    sleep 30
+    while true; do
+      echo "[$(date)] COPY FROM file into copy_demo"
+      psql -h pg18-master -U demo -d demo \
+        -c "TRUNCATE copy_demo" \
+        -c "COPY copy_demo FROM '/tmp/copy_demo.csv' WITH (FORMAT csv)" \
+        -c "ANALYZE copy_demo" \
+        >/dev/null 2>&1 || true
+      sleep 10
+
+      echo "[$(date)] COPY copy_demo TO PROGRAM (throttled reader)"
+      psql -h pg18-master -U demo -d demo -c \
+        "COPY copy_demo TO PROGRAM 'while [ \"\$(head -c 65536 | wc -c)\" -gt 0 ]; do sleep 0.2; done' WITH (FORMAT csv);" \
+        >/dev/null 2>&1 || true
+      sleep 10
+
+      echo "[$(date)] COPY FROM STDIN into copy_demo"
+      seq 1 $((copy_rows / 3)) | psql -h pg18-master -U demo -d demo -c \
+        "COPY copy_demo (id) FROM STDIN;" >/dev/null 2>&1 || true
+      sleep 60
+    done
+  ) &
+else
+  echo "=== COPY progress generator disabled (COPY_GENERATOR=off) ==="
+fi
+
+echo "=== Starting workload loop ==="
+
+# Disable autovacuum on customer_profiles to accumulate dead tuples for demo
+psql -h pg18-master -U demo -d demo -c \
+  "ALTER TABLE customer_profiles SET (autovacuum_enabled = false);"
+if [ -n "$PG17_HOST" ]; then
+  psql -h "$PG17_HOST" -U demo -d demo -c \
+    "ALTER TABLE customer_profiles SET (autovacuum_enabled = false);" 2>/dev/null || true
+fi
+
+cycle=0
+
+while true; do
+  cycle=$((cycle + 1))
+
+  # 1. Dead rows generation (visible in Maintenance Info)
+  psql -h "$ALT_HOST" -U demo -d demo -c "
+    DELETE FROM deadrows_test WHERE id IN (SELECT id FROM deadrows_test ORDER BY random() LIMIT 50);
+    INSERT INTO deadrows_test (data) SELECT 'new_' || i FROM generate_series(1, 50) i;
+  "
+
+  # 2. Index bloat generation (visible in Indexes Bloat)
+  psql -h pg18-master -U demo -d demo -c \
+    "UPDATE orders SET amount = amount + 0.01 WHERE id BETWEEN 1 AND 500;"
+
+  # 3. Dead tuples in customer_profiles (visible in Vacuum Stats thresholds)
+  psql -h pg18-master -U demo -d demo -c "
+    UPDATE customer_profiles SET updated_at = now(), notes = 'updated_' || id
+    WHERE id IN (SELECT id FROM customer_profiles ORDER BY random() LIMIT 100);
+    DELETE FROM customer_profiles
+    WHERE id IN (SELECT id FROM customer_profiles ORDER BY random() LIMIT 20);
+    INSERT INTO customer_profiles (first_name, last_name, email, bio, preferences)
+    SELECT 'New_' || i, 'User_' || i,
+           'new' || i || '_' || extract(epoch from now())::int || '@example.com',
+           repeat('Fresh data. ', 30),
+           '{\"theme\": \"dark\"}'::jsonb
+    FROM generate_series(1, 20) i;
+  "
+
+  # 4. HOT updates on hot_update_demo (visible in Row Estimate / fillfactor demo)
+  psql -h pg18-master -U demo -d demo -c "
+    UPDATE hot_update_demo SET counter = counter + 1, last_ping = now()
+    WHERE id IN (SELECT id FROM hot_update_demo ORDER BY random() LIMIT 200);
+  "
+
+  # 5. Diverse queries for pg_stat_statements variety (visible in Top10/Report)
+  psql -h "$ALT_HOST" -U demo -d demo <<'SQL'
+    SELECT count(*) FROM orders WHERE status = 'new';
+    SELECT avg(amount), max(amount) FROM orders WHERE created_at > now() - interval '30 days';
+    SELECT user_id, count(*) FROM orders GROUP BY user_id ORDER BY count(*) DESC LIMIT 10;
+    SELECT * FROM products p JOIN categories c ON c.id = p.category_id LIMIT 5;
+    SELECT * FROM events WHERE event_date > '2025-06-01' LIMIT 10;
+    SELECT s.channel, count(*), avg(e.latency_ms) FROM sessions s
+        JOIN session_events e ON e.session_id = s.id
+        WHERE e.status = 'failed' GROUP BY s.channel;
+SQL
+
+  psql -h pg18-master -U demo -d demo <<'SQL'
+    SELECT count(*) FROM orders WHERE user_id BETWEEN 1 AND 100;
+    SELECT status, count(*), avg(amount) FROM orders GROUP BY status;
+    SELECT * FROM orders WHERE amount > 9000 ORDER BY created_at DESC LIMIT 20;
+    SELECT * FROM customer_profiles WHERE bio IS NOT NULL ORDER BY random() LIMIT 5;
+    SELECT s.channel, count(*), avg(e.latency_ms) FROM sessions s
+        JOIN session_events e ON e.session_id = s.id
+        WHERE e.status = 'failed' GROUP BY s.channel;
+    SELECT count(*) FROM session_events e
+        JOIN sessions s ON s.id = e.session_id
+        WHERE e.status = 'timeout' AND s.channel = 'web';
+SQL
+
+  # 5b. Queries on pg18-standalone, whose pg_stat_statements lives in schema
+  #     "ext" — without them the custom-schema case would have nothing to show.
+  if [ -n "$STANDALONE_HOST" ]; then
+  psql -h "$STANDALONE_HOST" -U demo -d demo <<'SQL' 2>/dev/null
+    SELECT count(*) FROM orders;
+    SELECT status, count(*) FROM orders GROUP BY status;
+    SELECT * FROM orders ORDER BY created_at DESC LIMIT 10;
+SQL
+
+  # 5c. Queries on the discovered databases of pg18-standalone — Dasha finds
+  #     them itself, so they need traffic of their own to be worth opening.
+  psql -h "$STANDALONE_HOST" -U demo -d analytics <<'SQL' 2>/dev/null
+    SELECT event_type, count(*) FROM events GROUP BY event_type;
+    SELECT * FROM events WHERE user_id = (random() * 5000)::int ORDER BY created_at DESC LIMIT 20;
+SQL
+
+  psql -h "$STANDALONE_HOST" -U demo -d billing <<'SQL' 2>/dev/null
+    SELECT status, sum(amount) FROM invoices GROUP BY status;
+    SELECT i.id, i.amount, p.paid_at FROM invoices i JOIN payments p ON p.invoice_id = i.id LIMIT 20;
+SQL
+
+  psql -h "$STANDALONE_HOST" -U demo -d archive <<'SQL' 2>/dev/null
+    SELECT status, count(*) FROM orders_2024 GROUP BY status;
+    SELECT count(*) FROM orders_2024 WHERE created_at > timestamptz '2024-06-01';
+SQL
+  fi
+
+  # 6. Hash / range→hash partition load (hot-objects rollup demo)
+  #    Reads + writes spread across every partition, so the hot-objects top must
+  #    roll the leaves up into sensor_readings and metrics_2026_0N.
+  psql -h pg18-master -U demo -d demo -c "
+    INSERT INTO sensor_readings (sensor_id, reading)
+      SELECT (random()*10000)::int, (random()*100)::numeric(10,2) FROM generate_series(1, 3000);
+    SELECT count(*), avg(reading) FROM sensor_readings WHERE sensor_id BETWEEN 1 AND 4000;
+    SELECT sensor_id, count(*) FROM sensor_readings GROUP BY sensor_id ORDER BY count(*) DESC LIMIT 10;
+    INSERT INTO metrics (bucket, metric_date, value)
+      SELECT (random()*1000)::int, '2026-01-01'::date + (random()*58)::int, random()*1000 FROM generate_series(1, 1500);
+    SELECT metric_date, count(*), avg(value) FROM metrics GROUP BY metric_date;
+    SELECT count(*) FROM metrics WHERE bucket BETWEEN 1 AND 300;
+  "
+
+  # 7. Materialized view report: filters on columns its unique index does not
+  #    cover, so the advisor has a matview candidate to propose.
+  for host in $MASTERS; do
+    psql -h "$host" -U demo -d demo <<'SQL'
+    SELECT session_id, event_count FROM mv_session_stats
+      WHERE status = 'failed' AND event_count > 5
+      ORDER BY event_count DESC LIMIT 20;
+SQL
+  done
+
+  # Refreshed on its own rhythm — that is the cost an index on a matview carries.
+  if [ $((cycle % 10)) -eq 0 ]; then
+    for host in $MASTERS; do
+      psql -h "$host" -U demo -d demo -c \
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_session_stats;"
+    done
+  fi
+
+  # 8. Log insights: plans that trip the plan rules (a filter discarding most
+  #    rows, a row misestimate, a sort spilling to disk), one statement with a
+  #    fresh literal each cycle, a nested statement, and events for the
+  #    classifier (temp files, a statement timeout, an unknown role).
+  k=$((RANDOM % 1000))
+  for host in $MASTERS; do
+    psql -h "$host" -U demo -d demo <<SQL 2>/dev/null
+SET max_parallel_workers_per_gather = 0;
+SELECT count(*) FROM plan_demo WHERE k = $k AND payload LIKE '%ab%';
+SELECT count(*) FROM plan_demo WHERE k = $k AND id % 1000 = $k;
+SELECT plan_demo_count($k);
+SET work_mem = '64kB';
+SELECT id FROM plan_demo ORDER BY payload OFFSET 290000 LIMIT 1;
+RESET work_mem;
+RESET max_parallel_workers_per_gather;
+SELECT count(*) FROM plan_demo WHERE payload LIKE '%abc%';
+SET statement_timeout = '50ms';
+SELECT pg_sleep(1);
+SQL
+    psql -h "$host" -U ghost -d demo -c "SELECT 1" 2>/dev/null || true
+  done
+
+  # 8b. A plan record of ~350 KB: the IN list lands in the query text and in the
+  #     filter, past the 256 KiB VictoriaLogs line limit by default.
+  if [ $((cycle % 20)) -eq 1 ]; then
+    ids="$(seq -s, 1 30000)"
+    for host in $MASTERS; do
+      psql -h "$host" -U demo -d demo >/dev/null 2>&1 <<SQL || true
+SELECT count(*) FROM plan_demo WHERE id = ANY ('{$ids}'::int[]);
+SQL
+    done
+  fi
+
+  echo "[$(date)] Workload cycle completed"
+  sleep 15
+done

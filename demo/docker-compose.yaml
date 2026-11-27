@@ -1,0 +1,424 @@
+services:
+  # ============================================================
+  # PG18 Cluster: master + replica (streaming replication)
+  # ============================================================
+  pg18-master:
+    image: postgres:18-alpine
+    environment:
+      PG_LOG_DIR: /var/log/postgresql/pg18-master
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: demo
+    entrypoint: ["/pg-log-entrypoint.sh"]
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements,auto_explain
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - compute_query_id=on
+      # Log insights: analyzed text plans above 10 ms
+      - -c
+      - auto_explain.log_min_duration=10
+      - -c
+      - auto_explain.log_analyze=on
+      - -c
+      - auto_explain.log_buffers=on
+      - -c
+      - auto_explain.log_settings=on
+      - -c
+      - auto_explain.log_nested_statements=on
+      - -c
+      - wal_level=logical
+      - -c
+      - max_wal_senders=6
+      - -c
+      - max_replication_slots=6
+      - -c
+      - hot_standby=on
+      - -c
+      - track_io_timing=on
+      - -c
+      - hba_file=/etc/pg_hba.conf
+      - -c
+      - log_min_duration_statement=200
+    volumes:
+      - ./pg_hba.conf:/etc/pg_hba.conf:ro
+      - ./sql/fixture.sql:/docker-entrypoint-initdb.d/01-fixture.sql:ro
+      - ./sql/pg18-master-init.sh:/docker-entrypoint-initdb.d/02-init.sh:ro
+      - ./scripts/pg-log-entrypoint.sh:/pg-log-entrypoint.sh:ro
+      - pg-logs:/var/log/postgresql
+    networks:
+      - dasha-demo
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  pg18-replica:
+    image: postgres:18-alpine
+    environment:
+      PG_LOG_DIR: /var/log/postgresql/pg18-replica
+      PRIMARY_HOST: pg18-master
+      REPLICATION_SLOT: pg18_replica_slot
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+    entrypoint: ["/replica-entrypoint.sh"]
+    volumes:
+      - ./scripts/replica-entrypoint.sh:/replica-entrypoint.sh:ro
+      - pg-logs:/var/log/postgresql
+    depends_on:
+      pg18-master:
+        condition: service_healthy
+    networks:
+      - dasha-demo
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # ============================================================
+  # PG17 Cluster: master + 2 replicas (streaming replication)
+  # "Bad" settings for Settings Analyze section
+  # ============================================================
+  pg17-master:
+    image: postgres:17-alpine
+    environment:
+      PG_LOG_DIR: /var/log/postgresql/pg17-master
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: demo
+    entrypoint: ["/pg-log-entrypoint.sh"]
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements,auto_explain
+      - -c
+      - pg_stat_statements.track=all
+      # Log insights: analyzed json plans above 5 ms
+      - -c
+      - auto_explain.log_min_duration=5
+      - -c
+      - auto_explain.log_format=json
+      - -c
+      - auto_explain.log_analyze=on
+      - -c
+      - auto_explain.log_buffers=on
+      - -c
+      - auto_explain.log_settings=on
+      - -c
+      - auto_explain.log_nested_statements=on
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=6
+      - -c
+      - max_replication_slots=6
+      - -c
+      - hot_standby=on
+      - -c
+      - track_io_timing=on
+      - -c
+      - hba_file=/etc/pg_hba.conf
+      # "Bad" settings for Settings Analyze
+      - -c
+      - log_min_duration_statement=0
+      - -c
+      - autovacuum_vacuum_cost_delay=20
+      - -c
+      - huge_pages=off
+      - -c
+      - vacuum_cost_limit=200
+    volumes:
+      - ./pg_hba.conf:/etc/pg_hba.conf:ro
+      - ./sql/fixture.sql:/docker-entrypoint-initdb.d/01-fixture.sql:ro
+      - ./sql/pg17-master-init.sh:/docker-entrypoint-initdb.d/02-init.sh:ro
+      - ./scripts/pg-log-entrypoint.sh:/pg-log-entrypoint.sh:ro
+      - pg-logs:/var/log/postgresql
+    networks:
+      - dasha-demo
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  pg17-replica-1:
+    image: postgres:17-alpine
+    environment:
+      PG_LOG_DIR: /var/log/postgresql/pg17-replica-1
+      PRIMARY_HOST: pg17-master
+      REPLICATION_SLOT: pg17_replica1_slot
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+    entrypoint: ["/replica-entrypoint.sh"]
+    volumes:
+      - ./scripts/replica-entrypoint.sh:/replica-entrypoint.sh:ro
+      - pg-logs:/var/log/postgresql
+    depends_on:
+      pg17-master:
+        condition: service_healthy
+    networks:
+      - dasha-demo
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  pg17-replica-2:
+    image: postgres:17-alpine
+    environment:
+      PG_LOG_DIR: /var/log/postgresql/pg17-replica-2
+      PRIMARY_HOST: pg17-master
+      REPLICATION_SLOT: pg17_replica2_slot
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+    entrypoint: ["/replica-entrypoint.sh"]
+    volumes:
+      - ./scripts/replica-entrypoint.sh:/replica-entrypoint.sh:ro
+      - pg-logs:/var/log/postgresql
+    depends_on:
+      pg17-master:
+        condition: service_healthy
+    networks:
+      - dasha-demo
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # ============================================================
+  # PG18 Standalone: logical replication of orders from pg18-master
+  # ============================================================
+  pg18-standalone:
+    image: postgres:18-alpine
+    environment:
+      PG_LOG_DIR: /var/log/postgresql/pg18-standalone
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: demo
+    entrypoint: ["/pg-log-entrypoint.sh"]
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements,auto_explain
+      - -c
+      - pg_stat_statements.track=all
+      # Log insights: every plan, without ANALYZE, so the rules on actual rows stay dormant
+      - -c
+      - auto_explain.log_min_duration=0
+      - -c
+      - auto_explain.log_analyze=off
+      - -c
+      - wal_level=logical
+      - -c
+      - track_io_timing=on
+      - -c
+      - hba_file=/etc/pg_hba.conf
+    volumes:
+      - ./pg_hba.conf:/etc/pg_hba.conf:ro
+      - ./sql/pg18-standalone-init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+      - ./scripts/pg-log-entrypoint.sh:/pg-log-entrypoint.sh:ro
+      - pg-logs:/var/log/postgresql
+    depends_on:
+      pg18-master:
+        condition: service_healthy
+    networks:
+      - dasha-demo
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # ============================================================
+  # Keycloak (OIDC provider for auth demo)
+  # ============================================================
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.2
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HEALTH_ENABLED: "true"
+      KC_HOSTNAME_STRICT: "false"
+      KC_HOSTNAME_STRICT_HTTPS: "false"
+      KC_HTTP_ENABLED: "true"
+    command: start-dev --import-realm
+    volumes:
+      - ./keycloak/dasha-realm.json:/opt/keycloak/data/import/dasha-realm.json:ro
+      - ./keycloak/master-realm.json:/opt/keycloak/data/import/master-realm.json:ro
+    ports:
+      - "8080:8080"
+    networks:
+      - dasha-demo
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/9000 && echo -e 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && cat <&3 | grep -q '200 OK'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # ============================================================
+  # Storage DB for snapshots
+  # ============================================================
+  storage-db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: dasha
+      POSTGRES_PASSWORD: dasha
+      POSTGRES_DB: dasha_storage
+    networks:
+      - dasha-demo
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dasha -d dasha_storage"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # ============================================================
+  # Application
+  # ============================================================
+  # Released images by default; `make demo-lab-build` swaps in source builds
+  # through docker-compose.build.yaml.
+  backend:
+    image: dbulashev/dasha-backend:${DASHA_TAG:-latest}
+    pull_policy: always
+    volumes:
+      - ./dasha-demo.yaml:/etc/dasha/dasha.yaml:ro
+    depends_on:
+      pg18-master:
+        condition: service_healthy
+      pg17-master:
+        condition: service_healthy
+      pg18-standalone:
+        condition: service_healthy
+      storage-db:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    networks:
+      - dasha-demo
+
+  frontend:
+    image: dbulashev/dasha-frontend:${DASHA_TAG:-latest}
+    pull_policy: always
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    networks:
+      - dasha-demo
+
+  # MCP server (HTTP transport): exposes the fleet's PostgreSQL diagnostics as
+  # read-only MCP tools for AI assistants. Per-request identity passthrough — send
+  # the demo static token as `Authorization: Bearer demo-api-token-for-testing`
+  # (role viewer, sufficient for the read-only tools). Reachable at localhost:8765.
+  dasha-mcp:
+    image: dbulashev/dasha-mcp:${DASHA_TAG:-latest}
+    pull_policy: always
+    command: ["--http", ":8765", "--dasha-url", "http://backend:8000"]
+    ports:
+      - "8765:8765"
+    depends_on:
+      - backend
+    networks:
+      - dasha-demo
+    restart: unless-stopped
+
+  # One-shot: enables auto-snapshots with demo-friendly timings after
+  # the backend has migrated storage and seeded default config.
+  autosnapshot-seed:
+    image: postgres:18-alpine
+    entrypoint:
+      - sh
+      - -c
+      - |
+        until pg_isready -h storage-db -U dasha -d dasha_storage; do sleep 2; done
+        until psql -h storage-db -U dasha -d dasha_storage -tAc \
+          "SELECT 1 FROM autosnapshot_config_global WHERE id = 1" | grep -q 1; do
+          echo "waiting for backend to run migrations..."
+          sleep 3
+        done
+        psql -h storage-db -U dasha -d dasha_storage -f /autosnapshot-seed.sql
+        echo "autosnapshot config seeded"
+    environment:
+      PGPASSWORD: dasha
+    volumes:
+      - ./sql/autosnapshot-seed.sql:/autosnapshot-seed.sql:ro
+    depends_on:
+      storage-db:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    networks:
+      - dasha-demo
+    restart: on-failure
+
+  # Auto-snapshot daemon — same image, "autosnapshot" subcommand.
+  # Uses sh to run migrations first in case daemon starts before backend.
+  autosnapshot:
+    image: dbulashev/dasha-backend:${DASHA_TAG:-latest}
+    pull_policy: always
+    command: ["sh", "-c", "dasha migrate && dasha autosnapshot"]
+    volumes:
+      - ./dasha-demo.yaml:/etc/dasha/dasha.yaml:ro
+    depends_on:
+      storage-db:
+        condition: service_healthy
+      autosnapshot-seed:
+        condition: service_completed_successfully
+      pg18-master:
+        condition: service_healthy
+      pg17-master:
+        condition: service_healthy
+      pg18-standalone:
+        condition: service_healthy
+    networks:
+      - dasha-demo
+    restart: unless-stopped
+
+  # ============================================================
+  # Workload Generator
+  # ============================================================
+  workload-generator:
+    image: postgres:18-alpine
+    entrypoint: ["/workload-generator.sh"]
+    # Set SPIKE_GENERATOR=off to disable the built-in periodic activity spiker
+    # (keeps the steady baseline) for a clean controlled test via spike-test.sh:
+    #   SPIKE_GENERATOR=off docker compose -f demo/docker-compose.yaml up -d --force-recreate workload-generator
+    # LOCK_TABLE_GENERATOR=off keeps locked_table_demo readable at all times
+    # (the periodic ACCESS EXCLUSIVE lock is what makes "Describe table" return
+    # 423 while it is held).
+    # COPY_GENERATOR=off stops the periodic throttled COPY loads into copy_demo
+    # (the COPY cards on the Operation progress page); COPY_DEMO_ROWS sizes them.
+    environment:
+      SPIKE_GENERATOR: "${SPIKE_GENERATOR:-on}"
+      LOCK_TABLE_GENERATOR: "${LOCK_TABLE_GENERATOR:-on}"
+      COPY_GENERATOR: "${COPY_GENERATOR:-on}"
+      COPY_DEMO_ROWS: "${COPY_DEMO_ROWS:-300000}"
+    volumes:
+      - ./scripts/workload-generator.sh:/workload-generator.sh:ro
+    depends_on:
+      pg18-master:
+        condition: service_healthy
+      pg17-master:
+        condition: service_healthy
+      pg18-standalone:
+        condition: service_healthy
+    networks:
+      - dasha-demo
+    restart: on-failure
+
+networks:
+  dasha-demo:
+    driver: bridge
+
+# jsonlog files of every PostgreSQL host, tailed by the Fluent Bit of
+# docker-compose.logs.yaml.
+volumes:
+  pg-logs:

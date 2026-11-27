@@ -1,0 +1,100 @@
+{{- if .Values.frontend.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ template "dasha.fullname" $ }}-frontend
+  namespace: {{ template "dasha.namespace" $ }}
+  labels:
+    {{- include "dasha.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: frontend
+spec:
+  replicas: {{ .Values.frontend.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "dasha.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: frontend
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "dasha.selectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: frontend
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.frontend.podSecurityContext | nindent 8 }}
+      {{- with (coalesce .Values.frontend.nodeSelector .Values.nodeSelector) }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (coalesce .Values.frontend.affinity .Values.affinity) }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (coalesce .Values.frontend.tolerations .Values.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: nginx-cache
+          emptyDir: {}
+        - name: nginx-conf-d
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+      containers:
+        - name: frontend
+          image: {{ include "dasha.frontendImage" . }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.frontend.port }}
+              protocol: TCP
+          env:
+            - name: DASHA_BASE_PATH
+              value: {{ include "dasha.basePath" . | quote }}
+            - name: BACKEND_URL
+              value: {{ template "dasha.fullname" $ }}-backend:{{ .Values.backend.port }}
+            - name: FORCE_HTTPS_REDIRECT
+              value: {{ include "dasha.tlsEnabled" . | quote }}
+            - name: API_PROXY_READ_TIMEOUT
+              value: {{ include "dasha.proxyReadTimeout" . | quote }}
+            {{- if and .Values.mcp.enabled .Values.mcp.frontendProxy }}
+            - name: MCP_URL
+              value: {{ template "dasha.fullname" $ }}-mcp:{{ .Values.mcp.port }}
+            {{- end }}
+          volumeMounts:
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: nginx-conf-d
+              mountPath: /etc/nginx/conf.d
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: {{ printf "%s/" (include "dasha.basePath" .) | quote }}
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: {{ printf "%s/" (include "dasha.basePath" .) | quote }}
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          {{- with .Values.frontend.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

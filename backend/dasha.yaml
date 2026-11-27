@@ -1,0 +1,56 @@
+debug: true
+# External URL prefix; a non-empty DASHA_BASE_PATH overrides this value.
+base_path: ""
+clusters:
+  - name: home
+    username: postgres
+    password: postgres
+    databases:
+      - postgres
+    hosts:
+      - localhost
+      - my-postgresql.domain.local
+  - name: home2
+    username: postgres
+    password: postgres
+    databases:
+      - postgres
+    hosts:
+      - localhost
+      - my-postgresql.domain.local
+  - name: home-2
+    username: postgres
+    password: postgres
+    databases:
+      - postgres
+    hosts:
+      - localhost
+      - my-postgresql.domain.local
+
+# discovery:
+#   onprem_prod:                 # entry name = cluster name
+#     type: postgres
+#     config:
+#       hosts: [pg-01.local, pg-02.local]
+#       port: 5432               # default 5432
+#       user: dasha
+#       password: secret         # or password_from_env: DASHA_PG_PASSWORD
+#       bootstrap_db: postgres   # database the discovery query connects to
+#       refresh_interval: 5m     # default 5m, min 1m; a bare number is minutes
+#       db: ".*"                 # regex include
+#       exclude_db: "template.*" # regex exclude
+#   etcd:                        # one cluster per Patroni scope
+#     type: patroni
+#     config:
+#       dcs: etcd3               # etcd3 | consul
+#       namespace: /service      # Patroni namespace
+#       etcd3:
+#         endpoints: [http://etcd-1:2379]
+#         username: dasha_ro
+#         password_from_env: DASHA_ETCD_PASSWORD
+#       # consul: { address: http://consul:8500, token_from_env: DASHA_CONSUL_TOKEN }
+#       exclude_scope: "test-.*" # regex exclude over scope names
+#       user: dasha
+#       password_from_env: DASHA_PG_PASSWORD
+#       overrides:               # per scope
+#         billing: { user: dasha_billing, db: "^app$" }

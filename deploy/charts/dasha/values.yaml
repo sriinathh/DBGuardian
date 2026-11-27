@@ -1,0 +1,570 @@
+replicaCount: 1
+
+images:
+  pullPolicy: IfNotPresent
+  backend:
+    repository: dbulashev/dasha-backend
+    tag: ""  # defaults to appVersion
+  frontend:
+    repository: dbulashev/dasha-frontend
+    tag: ""
+  mcp:
+    repository: dbulashev/dasha-mcp
+    tag: ""  # defaults to appVersion
+
+# -- dasha.yaml config rendered as ConfigMap
+# Passwords must use password_from_env, never inline
+config:
+  # External URL prefix for both images; empty or "/" means root.
+  base_path: ""
+  debug: false
+  # pg_stats_view: monitoring.pg_stats  # custom view when user lacks pg_catalog.pg_stats access
+  # enable_query_stats_reset: false  # allow resetting pg_stat_statements via UI
+  # pgss_reset_function: monitoring.reset_pgss  # SECURITY DEFINER wrapper when the role lacks EXECUTE on pg_stat_statements_reset()
+
+  # -- API server timeouts (Go duration, 1s..10m each); defaults shown. A page that
+  # outgrows them (e.g. a bloated pg_stat_statements on PostgreSQL <= 17) needs
+  # write_timeout raised (read_timeout covers only reading the request), and
+  # frontend.proxyReadTimeout at least as long as write_timeout — plus the
+  # ingress/gateway timeout in front of the chart.
+  # http_server:
+  #   read_timeout: 30s
+  #   read_header_timeout: 10s
+  #   write_timeout: 30s
+  #   idle_timeout: 30s
+
+  # -- Log search (page /logs). Limits apply to every source; yandex-mdb clusters
+  # need no source of their own. sources[] adds external log stores; a cluster
+  # picks one with log_source, otherwise default_source serves it — including
+  # MDB-discovered clusters, which keep MDB logs only with log_source: yandex-mdb.
+  # log_search:
+  #   max_scan: 5000          # max records scanned per search
+  #   max_page_size: 1000     # upper bound for page_size
+  #   timeout_seconds: 30     # upstream read timeout
+  #   rate_limit:             # per user (per IP when anonymous); rps <= 0 disables
+  #     requests_per_second: 0.0333  # 1 request per 30s
+  #     burst: 10
+  #   admin_rate_limit:       # separate limit for the admin role
+  #     requests_per_second: 0.2     # 1 request per 5s
+  #     burst: 20
+  #   default_source: main
+  #   sources:
+  #     main:
+  #       type: opensearch
+  #       addresses: ["https://opensearch.example.net:9200"]
+  #       auth:
+  #         kind: basic       # none | basic | api_key
+  #         user: dasha
+  #         password_from_env: OS_PASSWORD
+  #       tls:
+  #         ca_file: /etc/dasha/os-ca.pem
+  #         insecure_skip_verify: false
+  #       batch_size: 1000
+  #       rate_limit:         # a local index needs no cloud-API budget
+  #         requests_per_second: 1
+  #         burst: 20
+  #       streams:
+  #         postgresql:
+  #           index: "pg-logs-{{ .Cluster }}-*"
+  #           selector:
+  #             cluster: "{{ .Cluster }}"
+  #           field_map:
+  #             preset: jsonlog   # jsonlog | csvlog | odyssey | none
+  #             timestamp: "@timestamp"
+  #             host: host.name
+  #             host_match: suffix
+  #             keyword_fields:   # when the store analyzes a matched field
+  #               error_severity: error_severity.keyword
+  #               host.name: host.name.keyword
+  #     vlogs:
+  #       type: victorialogs
+  #       addresses: ["https://vlogs.example.net:9428"]
+  #       auth:
+  #         kind: bearer      # none | basic | api_key | bearer
+  #         token_from_env: VL_TOKEN
+  #       tenant:             # 0/0 by default
+  #         account_id: 12
+  #         project_id: 34
+  #       max_boundary_ids: 1000
+  #       streams:
+  #         postgresql:
+  #           stream_selector:  # -> {cluster="prod"}
+  #             cluster: "{{ .Cluster }}"
+  #           selector:         # -> "app":="postgres"
+  #             app: postgres
+  #           field_map:
+  #             preset: jsonlog
+  #             timestamp: _time
+  #             text: _msg
+  #             host: host
+
+  # -- Connection pools to monitored clusters (one pool per host+database).
+  # Defaults: max_conns 4, max_conn_idle_time 2m. Behind a per-user connection
+  # pooler (Odyssey/PgBouncer) keep (hosts × databases) × max_conns + the
+  # autosnapshot pool under the user's pool_size limit; a short idle time returns
+  # connections to the pooler between refreshes. Example tightening below the
+  # defaults to fit a small per-user pool_size:
+  # db_pool:
+  #   max_conns: 2
+  #   max_conn_idle_time: 30s
+  # autosnapshot_db_pool:   # the daemon connects as the same user; per-field override of db_pool
+  #   max_conns: 2
+  #   max_conn_idle_time: 15s
+
+  # -- Authentication & authorization
+  # auth:
+  #   mode: none  # none | token | oidc
+  #   pat_min_role: admin  # who can manage personal access tokens: admin (default) | viewer
+  #
+  #   ## mode: token — static API keys
+  #   # tokens:
+  #   #   - name: monitoring
+  #   #     token_from_env: DASHA_TOKEN_MONITORING
+  #   #     role: viewer           # viewer (default) | admin
+  #
+  #   ## mode: oidc — OpenID Connect (Keycloak, Google, etc.)
+  #   # oidc:
+  #   #   issuer_url: "https://keycloak.example.com/realms/dasha"
+  #   #   client_id: "dasha-app"
+  #   #   client_secret_from_env: DASHA_OIDC_SECRET
+  #   #   scopes: ["openid", "profile", "email"]
+  #   #   redirect_url: "https://dasha.example.com/auth/callback"
+  #   #   role_claim: "realm_access.roles"   # or "groups" for corporate LDAP/AD groups
+  #   #   role_mapping:                      # map corporate groups to dasha roles (admin/viewer)
+  #   #     dba_team: admin
+  #   #     team_lead: admin
+  #   #     dev_team: viewer
+  #   #   deny_unmapped: false               # true: 403 for users in no role_mapping group (default: viewer)
+  #   # cookie_secret_from_env: DASHA_COOKIE_SECRET
+  #   # cookie_max_age: 86400
+  #   # tokens:  # API keys also work in oidc mode
+  #   #   - name: monitoring
+  #   #     token_from_env: DASHA_TOKEN_MONITORING
+  #   # rate_limit:
+  #   #   requests_per_second: 10
+  #   #   burst: 20
+
+  clusters: []
+  #  - name: my-cluster
+  #    username: postgres
+  #    password_from_env: CLUSTER_MY_CLUSTER_PASSWORD
+  #    port: "5432"
+  #    databases:
+  #      - postgres
+  #    hosts:
+  #      - pg-host.example.com
+  discovery: {}
+  #  yandex_mdb_prod:
+  #    type: yandex-mdb
+  #    config:
+  #      authorized_key: /secrets/prod/authorized_key.json
+  #      folder_id: "xxx"
+  #      user: postgres_monitoring
+  #      password_from_env: DISCOVERY_PROD_PASSWORD
+  #      refresh_interval: 5m
+  #      clusters:
+  #        - name: ".*"
+  #  onprem_prod:                 # entry name = cluster name; databases come from the cluster itself
+  #    type: postgres
+  #    config:
+  #      hosts: [pg-01.example.com, pg-02.example.com]
+  #      port: "5432"
+  #      user: postgres_monitoring
+  #      password_from_env: DISCOVERY_ONPREM_PASSWORD
+  #      bootstrap_db: postgres   # database the discovery query connects to
+  #      refresh_interval: 5m
+  #      exclude_db: "template.*"
+
+  # -- Snapshot storage (optional): a PostgreSQL DB for pgss snapshots and Health
+  # Score weight overrides. The DB connection can be split into two roles:
+  #   dsn           — service role used for all reads/writes (DML); in a hardened
+  #                   setup this role has NO privilege to create/alter tables.
+  #   dsn_migration — privileged role that runs DDL: migrations and daily
+  #                   partition creation. Falls back to dsn when unset.
+  # Provide both as *_from_env so credentials come from a Secret, not the ConfigMap.
+  # storage:
+  #   dsn_from_env: DASHA_STORAGE_DSN                      # service role (DML)
+  #   dsn_migration_from_env: DASHA_STORAGE_DSN_MIGRATION  # DDL role (optional)
+  #   leader_election: true  # advisory-lock leader election for autosnapshot.replicaCount > 1; needs a direct/session-pooled connection (see the autosnapshot section)
+  # Run `dasha migrate` (e.g. a Job / initContainer using the migration role) to
+  # create the tables and partitions up front; the long-running service then
+  # only needs the DML role. Partition creation at snapshot-write time also uses
+  # dsn_migration (falling back to dsn).
+
+  # -- Metrics-backed Health Score (optional)
+  # Computes the score, recommendations and a history trend from a
+  # Prometheus/VictoriaMetrics-compatible datasource instead of the point-in-time
+  # SQL snapshot; falls back to the snapshot when the datasource is unavailable or
+  # a target is unmatched. Durations are Go strings (e.g. 10s, 672h).
+  # Validate label matching at: GET /api/common/health-score/datasource/status
+  # health_score:
+  #   # database_concurrency: 4  # databases of one instance read at once
+  #   # fleet:                    # GET /api/common/health-score/fleet
+  #   #   budget: 10s             # max 25s; the overview answers within it, the rest is marked uncomputed
+  #   #   default_limit: 20
+  #   #   candidate_margin: 15    # exact scores past the top 50, picked by the estimate
+  #   #   sticky_ttl: 1h          # a recent top instance stays a candidate this long
+  #   #   result_ttl: 60s         # a result is reused this long
+  #   #   snapshot_concurrency: 8 # SQL snapshots at once, shared by all fleet computations
+  #   #   instance_timeout: 5s
+  #   #   allow_exhaustive: false # exhaustive=true scores every instance exactly
+  #   #   max_computations: 4     # overviews computed at once; a request over it gets 503
+  #   metrics:
+  #     enabled: true
+  #     datasource:
+  #       url: "http://victoria-metrics.monitoring.svc:8428"  # VictoriaMetrics / Prometheus base URL
+  #       # timeout: 10s
+  #       # max_query_bytes: 14000  # one batched query; keep under vmselect -search.maxQueryLen
+  #       # max_concurrency: 4       # batched queries in flight
+  #       # auth:                            # datasource credentials — treat as secret
+  #       #   type: bearer                    # none | bearer | basic
+  #       #   token_from_env: DASHA_METRICS_DATASOURCE_TOKEN        # bearer: env-injected token
+  #       #   # username: monitoring          # basic auth:
+  #       #   # password_from_env: DASHA_METRICS_DATASOURCE_PASSWORD
+  #       #   # token / password               # inline alternative (avoid — lands in the ConfigMap)
+  #       # Provide the env vars via secrets.existingSecret or secrets.externalSecret.data below.
+  #
+  #     # Which provider feeds each role: core = PG internals, pooler, host.
+  #     providers_default:
+  #       core: pgscv         # pgscv (self-managed and YC MDB via remote scrape)
+  #       pooler: yc_native   # yc_native (YC pooler) | pgbouncer (self-managed via pgSCV)
+  #       host: yc_native     # yc_native (YC host)   | pgscv_system (self-managed system collector)
+  #
+  #     # Label-selector templates per provider — Go templates over a target's
+  #     # vars: {{.Env}} (discovery label, e.g. folder), {{.Cluster}}/{{.Service}}
+  #     # (cluster name — most YC MDB + pgscv schemes key by name), {{.ServiceID}}
+  #     # (MDB cluster UUID, for schemes keyed by id), {{.Host}} (FQDN), {{.Container}}
+  #     # (short host). The defaults below already use the name, so a YC MDB + pgscv
+  #     # setup typically needs NO selectors override; set them only to match a
+  #     # different label scheme (e.g. resource_id="{{.ServiceID}}" if you key by UUID).
+  #     # selectors:
+  #     #   pgscv:            'cluster="{{.Env}}",service_id="{{.Service}}",container="{{.Container}}"'
+  #     #   yc_native_host:   'cluster="{{.Env}}",resource_id="{{.Service}}"'
+  #     #   yc_native_pooler: 'cluster="{{.Env}}",subcluster_name="{{.Service}}"'
+  #     #   pgbouncer:        'cluster="{{.Env}}",service_id="{{.Service}}",container="{{.Container}}"'
+  #     #   pgscv_system:     'cluster="{{.Env}}",service_id="{{.Service}}",container="{{.Container}}"'
+  #
+  #     # Map each Dasha (cluster, instance) onto the datasource label values.
+  #     targets:
+  #       - cluster: my-cluster        # Dasha cluster name
+  #         instance: pg-host          # Dasha instance (host)
+  #         env: prod                  # -> cluster label
+  #         service: my-cluster        # -> service_id / resource_id / subcluster_name
+  #         host: pg-host.example.com  # -> host label (full FQDN, join key)
+  #         container: pg-host         # -> container label (pgSCV short FQDN)
+  #         # providers:               # optional per-target provider override
+  #         #   core: pgscv
+  #
+  #     # Service discovery: clusters found via `discovery:` (e.g. Yandex MDB) are
+  #     # auto-mapped from their discovery metadata, so you can OMIT them from
+  #     # targets[] above. Host FQDN -> {{.Host}}, cluster name -> {{.Cluster}}/{{.Service}},
+  #     # cloud resource id (MDB cluster id) -> {{.ServiceID}}, folder label -> {{.Env}},
+  #     # short host -> {{.Container}}; providers come from providers_default (e.g. core: pgscv, pooler/host:
+  #     # yc_native). A static targets[] entry always overrides the derived one.
+  #     # auto_map_discovered: true       # set false to require explicit targets[]
+  #     # discovery_env_label: folder_id  # discovery label feeding {{.Env}}.
+  #     #   Built-in labels per discovered cluster: folder_id (cloud folder UUID)
+  #     #   and folder (the `discovery:` map key, e.g. dev/uat/prod). Set this to
+  #     #   `folder` when your metrics carry cluster="<env>" matching that key.
+  #
+  #     # Tuning (optional; sensible defaults shown):
+  #     # baseline: { window: 672h, min_history: 336h, cache_ttl: 30m }  # seasonal baseline window / min history / refresh period
+  #     # dips:     { score_points: 10, latency_factor: 2.0 }
+  #     # floor:    { wraparound_left: 200000000 }        # xacts-left below this -> critical
+  #
+  #     # Role connection saturation (yc_native pooler provider): scores the worst
+  #     # per-role sessions/conn_limit ratio. Drop service roles so a busy exporter
+  #     # or migrator does not inflate the score. role_label is the series label
+  #     # carrying the role name; exclude_roles replaces the default and is matched
+  #     # against it with a negative regex.
+  #     # role_label: query_type
+  #     # exclude_roles: [postgres_exporter, migrator]
+  #
+  #   ## Self-managed example (VictoriaMetrics + pgSCV + pgbouncer):
+  #   # metrics:
+  #   #   enabled: true
+  #   #   datasource: { url: "http://victoria-metrics:8428" }
+  #   #   providers_default: { core: pgscv, pooler: pgbouncer, host: pgscv_system }
+  #   #   selectors:
+  #   #     pgscv:        'host="{{.Host}}",job="pgscv"'
+  #   #     pgbouncer:    'service_id="pgbouncer:6432",job="pgscv"'
+  #   #     pgscv_system: 'service_id="system:0",job="pgscv"'
+  #   #   targets:
+  #   #     - { cluster: my-cluster, instance: pg-host, env: prod, service: pg-host, host: pg-host, container: pg-host }
+
+# -- Secrets for environment variables (passwords, etc.)
+# Option A: provide existing Secret name containing all password env vars
+# Option B: create ExternalSecret via ESO
+esoVersion: v1beta1
+secrets:
+  existingSecret: ""
+  externalSecret:
+    enabled: false
+    refreshInterval: "1m"
+    secretStoreRef:
+      name: ""
+      kind: ClusterSecretStore
+    data: []
+    #  - secretKey: CLUSTER_MY_CLUSTER_PASSWORD
+    #    remoteRef:
+    #      key: ycloud/my-cluster
+    #      property: password_monitoring_user
+    #  - secretKey: DISCOVERY_PROD_PASSWORD
+    #    remoteRef:
+    #      key: ycloud/monitoring
+    #      property: password_monitoring
+    #  # Auth secrets (for mode: token or oidc)
+    #  - secretKey: DASHA_TOKEN_MONITORING
+    #    remoteRef:
+    #      key: dasha/auth
+    #      property: token_monitoring
+    #  - secretKey: DASHA_OIDC_SECRET
+    #    remoteRef:
+    #      key: dasha/auth
+    #      property: oidc_client_secret
+    #  - secretKey: DASHA_COOKIE_SECRET
+    #    remoteRef:
+    #      key: dasha/auth
+    #      property: cookie_secret
+    #  # Health Score metrics datasource auth (token_from_env / password_from_env)
+    #  - secretKey: DASHA_METRICS_DATASOURCE_TOKEN
+    #    remoteRef:
+    #      key: dasha/metrics
+    #      property: datasource_token
+    #  # Snapshot storage DSNs (service role for DML, migration role for DDL)
+    #  - secretKey: DASHA_STORAGE_DSN
+    #    remoteRef:
+    #      key: dasha/storage
+    #      property: dsn_service
+    #  - secretKey: DASHA_STORAGE_DSN_MIGRATION
+    #    remoteRef:
+    #      key: dasha/storage
+    #      property: dsn_migration
+
+# -- Cloud SA keys for service discovery (one per folder/provider)
+# Each entry creates a volume mount with authorized_key.json
+cloudSAKeys: []
+#  - name: prod
+#    # Path where authorized_key.json will be mounted
+#    mountPath: /secrets/prod
+#    # Option A: existing Secret (must contain key "authorized_key.json")
+#    existingSecret: ""
+#    # Option B: create ExternalSecret via ESO
+#    externalSecret:
+#      enabled: false
+#      refreshInterval: 1m
+#      secretStoreRef:
+#        name: ""
+#        kind: ClusterSecretStore
+#      remoteRef:
+#        key: ycloud/monitoring
+#        property: sa_cloud_auth_key
+
+imagePullSecrets: []
+
+frontend:
+  enabled: true
+  replicaCount: 1
+  port: 3000
+  # -- nginx proxy_read_timeout for /api/ (nginx duration: 30s, 2m).
+  # Keep it >= config.http_server.write_timeout.
+  proxyReadTimeout: 30s
+  resources: {}
+  # nginx official image runs as UID/GID 101
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 101
+    runAsGroup: 101
+    fsGroup: 101
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+backend:
+  port: 8000
+  resources: {}
+  terminationGracePeriodSeconds: 30
+  # -- Extra environment variables for the backend container.
+  # Each entry names the variable explicitly and points at a single Secret key, so
+  # the key can be renamed on the way in. Use this when the Secret is owned by
+  # someone else (Dex, an operator, a neighbouring chart) and its key names are not
+  # the ones *_from_env expects. On a name collision these win over envFrom.
+  extraEnv: []
+  #  - name: DASHA_OIDC_SECRET    # variable name in the pod (config: client_secret_from_env)
+  #    valueFrom:
+  #      secretKeyRef:
+  #        name: dasha-oidc-secret
+  #        key: clientSecret       # key name in the Secret
+  # -- Extra envFrom sources for the backend container: imports a Secret/ConfigMap
+  # whole, variable names equal key names verbatim (no renaming), so each key must
+  # already be a valid env var name — Kubernetes silently skips the ones that are
+  # not (a `client-secret` key never arrives, `clientSecret` does). Use it to add
+  # sources beyond the chart's own env Secret (secrets.existingSecret, or the one
+  # secrets.externalSecret creates), which is limited to one. Sources listed later
+  # win over earlier ones.
+  extraEnvFrom: []
+  #  - secretRef:
+  #      name: dasha-db-passwords
+  # -- Extra volumes to attach to the backend pod, i.e. for keycloak or pg certs
+  extraVolumes: []
+  #  - name: certs
+  #    secret:
+  #      secretName: pg-client-certs
+  # -- Extra volumeMounts for the backend container
+  extraVolumeMounts: []
+  #  - name: certs
+  #    mountPath: /etc/ssl/pg
+  #    readOnly: true
+
+# -- Auto-snapshot daemon ("dasha autosnapshot")
+# Separate Deployment running the same image with a different entrypoint.
+# Runs a single instance by default. For HA (replicaCount>=2) you MUST enable
+# advisory-lock leader election by setting `storage.leader_election: true` in the
+# config, otherwise every replica runs independently and takes duplicate snapshots.
+# Leader election is off by default (incompatible with transaction-pooling proxies).
+autosnapshot:
+  enabled: false
+  replicaCount: 1
+  resources: {}
+  terminationGracePeriodSeconds: 30
+  # -- Same semantics as backend.extraEnv / backend.extraEnvFrom (documented above).
+  # The daemon reads the same config, so it needs the same variables as the backend.
+  extraEnv: []
+  extraEnvFrom: []
+  extraVolumes: []
+  extraVolumeMounts: []
+
+# -- MCP connector (dasha-mcp): optional read-only MCP server over the Dasha API
+# for AI assistants. Runs in HTTP/SSE mode with per-user token passthrough — each
+# client sends its own personal access token in the Authorization header, so the
+# user's RBAC is preserved and there is no shared server token by default.
+mcp:
+  enabled: false
+  replicaCount: 1
+  port: 8765
+  # -- Dasha API base URL the server calls. Empty = in-cluster backend Service.
+  dashaUrl: ""
+  # -- Per-request timeout for outbound Dasha API calls (Go duration).
+  timeout: 30s
+  # -- Language of the knowledge-base resources, playbook prompts and
+  # instructions: en | ru. Empty = en. Tool names/schemas/results stay English.
+  lang: ""
+  # NOTE: there is intentionally no shared-token option. Every request must carry
+  # its own credential (Authorization: Bearer / X-API-Key) — a shared fallback
+  # identity would collapse per-user RBAC and audit for all header-less clients.
+  # -- Publish the MCP endpoint at <ui-host>/mcp so it reuses the UI's Ingress/Gateway
+  # and TLS instead of needing its own: the frontend nginx proxies it (in a headless
+  # deploy the /mcp rule goes to the Ingress/HTTPRoute instead), forwarding the
+  # caller's token untouched. false = no chart-managed proxy; expose the Service
+  # yourself as described below.
+  frontendProxy: true
+  # -- Service type for the MCP endpoint. Independent of the UI Service so exposing
+  # the dashboard (service.type) does not also publish the plain-HTTP MCP port.
+  # Empty = fall back to service.type.
+  service:
+    type: ClusterIP
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # With frontendProxy disabled, expose the MCP endpoint by fronting this Service
+  # with your own Ingress/Gateway (TLS terminated there) — the pod speaks plain HTTP/SSE.
+
+service:
+  type: ClusterIP
+
+ingress:
+  enabled: false
+  className: ""
+  # When raising config.http_server timeouts, raise the controller's too, e.g. for
+  # ingress-nginx (default 60s):
+  #   nginx.ingress.kubernetes.io/proxy-read-timeout: "180"
+  #   nginx.ingress.kubernetes.io/proxy-send-timeout: "180"
+  annotations: {}
+  domain: dasha.example.com
+  tls:
+    enabled: false
+    secretName: ""
+    # Namespace where the cert-manager Certificate is created.
+    # Useful when the ingress controller lives in a separate namespace (e.g. Istio)
+    # and reads TLS secrets from its own namespace. Empty = release namespace.
+    certNamespace: ""
+    # Auto-add nginx-ingress ssl-redirect annotations when tls is enabled.
+    # Set to false if you want to serve plain HTTP alongside HTTPS.
+    redirect: true
+    # cert-manager integration
+    certManager:
+      enabled: false
+      issuer: cluster-issuer
+
+# -- Kubernetes Gateway API (gateway.networking.k8s.io/v1)
+# Portable alternative to Ingress. Mutually exclusive with ingress.enabled.
+# Implementations bound a request with their own timeout (HTTPRoute
+# rules[].timeouts.request or an implementation policy); keep it above
+# config.http_server.write_timeout when raising the latter.
+gatewayAPI:
+  enabled: false
+  # gatewayClassName: istio | nginx | envoy | cilium | ...
+  gatewayClassName: istio
+  hostname: dasha.example.com
+  # Create the Gateway (and its Certificate). Set to false to render only the
+  # HTTPRoute and attach it to a Gateway the chart does not own — configure it
+  # under existingGateway below.
+  createGateway: true
+  # Gateway to attach the HTTPRoute to when createGateway=false.
+  existingGateway:
+    # Required when createGateway=false.
+    name: ""
+    # Empty = gatewayNamespace, then release namespace.
+    namespace: ""
+    # Listener to attach to. Empty = no sectionName, i.e. every listener of that
+    # Gateway whose hostname and protocol accept this route — a plain HTTP one
+    # included. Name the HTTPS listener explicitly when tls.enabled=true.
+    sectionName: ""
+    # HTTP listener for the HTTP→HTTPS redirect route. The redirect route is only
+    # rendered when this is set: without a sectionName it would also attach to the
+    # HTTPS listener and loop. Must differ from sectionName above. Empty = no
+    # redirect route (the Gateway owner usually already redirects).
+    redirectSectionName: ""
+  # Namespace for the Gateway resource. Empty = release namespace.
+  # Some implementations (e.g. Istio) expect the Gateway in the same namespace as the controller (istio-system).
+  gatewayNamespace: ""
+  # AllowedRoutes for cross-namespace HTTPRoute attachment.
+  allowedRoutes:
+    namespaces:
+      from: Same  # Same | Selector | All
+  tls:
+    enabled: false
+    certificateRef:
+      kind: Secret
+      # name: defaults to {fullname}-tls
+      name: ""
+    certManager:
+      enabled: false
+      issuer: cluster-issuer
+    # Auto-create an HTTPRoute with RequestRedirect filter on the HTTP listener.
+    redirect: true
+
+nameOverride: ""
+fullnameOverride: ""
+namespaceOverride: ""
+
+podAnnotations: {}
+# Pod-level securityContext (applied to backend pod by default; frontend overrides via .frontend.podSecurityContext)
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+# Container-level securityContext (applied to both backend and frontend containers)
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+nodeSelector: {}
+tolerations: []
+affinity: {}
